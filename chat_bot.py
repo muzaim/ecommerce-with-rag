@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 
 import httpx
@@ -10,32 +11,110 @@ from config import load_settings
 from db import DBConnection, create_db_connection, ensure_connection
 
 
-SEARCH_SQL = """
-SELECT text, vec_cosine_distance(embedding, %s) AS distance
+VECTOR_SEARCH_SQL = """
+SELECT doc_id, source_view, text, vec_cosine_distance(embedding, %s) AS distance
 FROM documents
 ORDER BY distance ASC
 LIMIT %s
 """
+
+ORDER_CODE_RE = re.compile(r"\bORD-\d{4}-\d+\b", re.IGNORECASE)
+SKU_CODE_RE = re.compile(r"\bSKU-[A-Z0-9]+-\d+\b", re.IGNORECASE)
+CUSTOMER_CODE_RE = re.compile(r"\bCUST-\d+\b", re.IGNORECASE)
+
+
+def extract_exact_doc_ids(query: str) -> list[str]:
+    """Extract deterministic doc_id keys for explicit ORD/SKU/CUST codes in a query."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    for prefix, pattern in (
+        ("order", ORDER_CODE_RE),
+        ("product", SKU_CODE_RE),
+        ("customer", CUSTOMER_CODE_RE),
+    ):
+        for match in pattern.findall(query):
+            doc_id = f"{prefix}:{match.upper()}"
+            if doc_id not in seen:
+                seen.add(doc_id)
+                candidates.append(doc_id)
+
+    return candidates
+
+
+def fetch_exact_documents(
+    database: DBConnection,
+    doc_ids: list[str],
+) -> list[dict[str, object]]:
+    """Fetch exact document rows matching the given deterministic doc_ids."""
+    if not doc_ids:
+        return []
+
+    placeholders = ", ".join(["%s"] * len(doc_ids))
+    sql = f"SELECT doc_id, source_view, text FROM documents WHERE doc_id IN ({placeholders})"
+
+    cursor = database.cursor()
+    try:
+        cursor.execute(sql, tuple(doc_ids))
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+
+    by_id = {
+        doc_id: {
+            "doc_id": doc_id,
+            "source_view": source_view,
+            "text": text,
+            "distance": 0.0,
+        }
+        for doc_id, source_view, text in rows
+    }
+    return [by_id[doc_id] for doc_id in doc_ids if doc_id in by_id]
 
 
 def search_document(
     database: DBConnection,
     embedder: SentenceTransformer,
     query: str,
-    k_top: int = 5,
+    k_top: int = 8,
 ) -> list[dict[str, object]]:
-    """Find top-k most similar documents in TiDB using cosine distance."""
+    """Combine exact ORD/SKU/CUST lookup with TiDB cosine distance search."""
     ensure_connection(database)
 
+    exact_ids = extract_exact_doc_ids(query)
+    exact_docs = fetch_exact_documents(database, exact_ids)
+    results: list[dict[str, object]] = list(exact_docs[:k_top])
+    seen_ids = {str(doc["doc_id"]) for doc in results}
+
+    if len(results) >= k_top:
+        return results
+
     query_embedding = json.dumps(embedder.encode(query).tolist())
+    fetch_limit = k_top + len(seen_ids)
+
     cursor = database.cursor()
     try:
-        cursor.execute(SEARCH_SQL, (query_embedding, k_top))
+        cursor.execute(VECTOR_SEARCH_SQL, (query_embedding, fetch_limit))
         rows = cursor.fetchall()
     finally:
         cursor.close()
 
-    return [{"text": text, "distance": distance} for text, distance in rows]
+    for doc_id, source_view, text, distance in rows:
+        if doc_id in seen_ids:
+            continue
+        seen_ids.add(doc_id)
+        results.append(
+            {
+                "doc_id": doc_id,
+                "source_view": source_view,
+                "text": text,
+                "distance": distance,
+            }
+        )
+        if len(results) >= k_top:
+            break
+
+    return results
 
 
 def response_query(
@@ -44,15 +123,21 @@ def response_query(
     llm_agent: ollama.Client,
     model: str,
     query: str,
-    k_top: int = 5,
+    k_top: int = 8,
 ) -> str:
-    """Retrieve relevant context from TiDB and generate an answer via Ollama."""
+    """Retrieve source-attributed e-commerce context from TiDB and generate an answer."""
     retrieved_docs = search_document(database, embedder, query, k_top=k_top)
-    context = "\n".join(str(doc["text"]) for doc in retrieved_docs)
+    context = "\n".join(
+        f"[Sumber: {doc['source_view']}] {doc['text']}" for doc in retrieved_docs
+    )
 
     prompt = (
-        "Jawab pertanyaan pengguna hanya berdasarkan konteks berikut.\n"
-        "Jika jawabannya tidak ada di konteks, katakan bahwa kamu tidak tahu.\n\n"
+        "Kamu adalah asisten data e-commerce internal. Jawab pertanyaan pengguna hanya "
+        "berdasarkan konteks berikut.\n"
+        "Jika informasi yang ditanyakan tidak ada di konteks, katakan secara jujur bahwa "
+        "data tersebut tidak ditemukan di konteks.\n"
+        "Sertakan angka, kode pesanan, SKU, atau status secara akurat sesuai konteks "
+        "tanpa mengarang.\n\n"
         f"Konteks:\n{context}\n\n"
         f"Pertanyaan: {query}"
     )
@@ -80,7 +165,7 @@ def main() -> int:
     llm_agent = ollama.Client(host=settings.ollama_host)
     embedder = SentenceTransformer(settings.embedding_model)
 
-    print("Chatbot started. Type 'exit', 'quit', or 'q' to stop.")
+    print("E-commerce RAG chatbot started. Type 'exit', 'quit', or 'q' to stop.")
     try:
         while True:
             try:
@@ -103,6 +188,7 @@ def main() -> int:
                     llm_agent=llm_agent,
                     model=settings.ollama_model,
                     query=query_text,
+                    k_top=settings.rag_top_k,
                 )
                 print(f"Chatbot: {answer}")
             except mysql.connector.Error as exc:

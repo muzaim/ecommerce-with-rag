@@ -20,7 +20,7 @@ class Settings:
     ollama_host: str
     ollama_model: str
     embedding_model: str
-    knowledge_csv_path: str
+    rag_top_k: int
 
 
 def load_settings(env_file: str | Path | None = None) -> Settings:
@@ -44,6 +44,14 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
     except ValueError as exc:
         raise ValueError(f"Invalid DB_PORT value '{raw_port}': must be an integer.") from exc
 
+    raw_top_k = os.getenv("RAG_TOP_K", "8").strip() or "8"
+    try:
+        rag_top_k = int(raw_top_k)
+    except ValueError as exc:
+        raise ValueError(f"Invalid RAG_TOP_K value '{raw_top_k}': must be a positive integer.") from exc
+    if rag_top_k < 1:
+        raise ValueError(f"Invalid RAG_TOP_K value '{raw_top_k}': must be >= 1.")
+
     ssl_ca = os.getenv("DB_SSL_CA", "").strip() or certifi.where()
 
     return Settings(
@@ -59,6 +67,5 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         or "llama3:latest",
         embedding_model=os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip()
         or "BAAI/bge-m3",
-        knowledge_csv_path=os.getenv("KNOWLEDGE_CSV_PATH", "data_knowledge.csv").strip()
-        or "data_knowledge.csv",
+        rag_top_k=rag_top_k,
     )

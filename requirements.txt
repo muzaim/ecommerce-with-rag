@@ -1,6 +1,5 @@
 certifi
 mysql-connector-python
 ollama
-pandas
 python-dotenv
 sentence-transformers
